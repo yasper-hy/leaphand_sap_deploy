@@ -35,8 +35,17 @@ git clone https://github.com/yasper-hy/leaphand_sap_deploy.git
 cd leaphand_sap_deploy
 python3 -m venv .venv
 source .venv/bin/activate
+
+# For a CPU-only hardware host (typical), install CPU torch first so pip
+# does NOT pull the 2GB+ CUDA wheel as a transitive dep:
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+
 pip install -r requirements.txt
 ```
+
+If the hardware host happens to have an NVIDIA GPU and you want CUDA torch
+for other reasons, skip the CPU wheel and run `pip install -r
+requirements.txt` directly.
 
 `DynamixelClient` ships with LEAP's reference repo; clone it next to this one
 and put its utils package on `PYTHONPATH`:
@@ -62,6 +71,10 @@ ls -la /dev/ttyUSB*
 # should list e.g. /dev/ttyUSB0
 ```
 
+If your U2D2 shows up under a different path (some udev setups prefer
+`/dev/serial/by-id/usb-ROBOTIS_*`), note the path — you will pass it via
+`--usb-port` in Section 3.
+
 ## 2. Smoke-test the Python side (no hardware needed)
 
 ```bash
@@ -74,10 +87,38 @@ in the active environment.
 
 ## 3. Real-hardware bring-up
 
+### Initial pose (`q0`)
+
+For `--backend real` the CLI defaults `q0` to the LEAP reference **grasp
+pose** (see `DEFAULT_GRASP_POSE_SIM` in `leap_sap_pd/constants.py`).
+`RealLeapHandBackend.reset()` then reads the servo positions once and
+*linearly interpolates* from there to `q0` over 4 seconds before the
+sinusoid starts. This is intentional: sim-order zero is not the mechanical
+neutral of the LEAP hand, so booting every servo to `q_real = π` in a
+single step at `kP=800` can slam a finger.
+
+- Default for `--backend real`: grasp pose (safe home, matches
+  `reorient_z.py`).
+- Default for `--backend sim`: zeros (matches the sim stack).
+- `--zero-pose`: force zeros even for real. Only use this after you've
+  confirmed the hand is already physically near sim-zero.
+- `--use-grasp-pose`: force grasp pose even for sim. Useful when you want
+  the two backends to share an identical trajectory.
+
+### First run
+
 Always start with **one** joint at a small amplitude:
 
 ```bash
 python joint_demo.py --backend real \
+    --hold-joint-idx 0 --amplitude 0.1 --frequency 0.25 --duration 3
+```
+
+If the USB device is not at `/dev/ttyUSB[0-3]`, add `--usb-port`:
+
+```bash
+python joint_demo.py --backend real \
+    --usb-port /dev/serial/by-id/usb-ROBOTIS_USB_to_Dynamixel-... \
     --hold-joint-idx 0 --amplitude 0.1 --frequency 0.25 --duration 3
 ```
 
@@ -98,21 +139,27 @@ python joint_demo.py --backend real \
 `DynamixelClient` on `PYTHONPATH`) raises `RuntimeError` with a full
 reproduction recipe rather than silently succeeding.
 
-Common flags:
+### Ctrl+C is safe
+
+The CLI wraps the control loop in `try/finally`, so `KeyboardInterrupt`
+disables torque on every servo before the process exits (mechanical slop
+resumes, servos cool down). You do **not** have to kill power in a hurry.
+
+### Flags
 
 | Flag | Default | Effect |
 | ---- | ------- | ------ |
 | `--hold-joint-idx N` | off | Lock every joint at `q0` except index `N`, animate only that one. Safest starting point on a new hand. |
-| `--use-grasp-pose` | off | Start from the LEAP reference grasp pose instead of all-zeros. Useful when the reorientation task's `q0` is the expected home. |
+| `--use-grasp-pose` | on for real, off for sim | Force q0 to `DEFAULT_GRASP_POSE_SIM`. |
+| `--zero-pose` | off | Force q0 to `zeros(16)`. Dangerous for real unless the hand is already near sim-zero. |
 | `--amplitude` | 0.3 rad | Sinusoid half-swing. Keep ≤ 0.15 for first power-on. |
 | `--frequency` | 0.5 Hz | Sinusoid frequency. Raise gradually. |
 | `--per-joint-freq` | `None` | 16 comma-separated floats overriding `--frequency` per joint. |
 | `--duration` | 10 s | Closed-loop run length. |
 | `--control-hz` | 30 Hz | Outer command rate. |
+| `--usb-port` | auto-probe `/dev/ttyUSB[0-3]` | Explicit Dynamixel device path. |
+| `--baudrate` | 4000000 | Override Dynamixel baudrate (LEAP stock is 4 Mbps). |
 | `--dump-npz PATH` | off | Save target / q / qd trajectories for post-run analysis. |
-
-On Ctrl+C the script exits without disabling torque; restart it to let
-`RealLeapHandBackend.close()` disable torque cleanly, or disconnect power.
 
 ## 4. Sim <-> real contract (what the controller promises)
 

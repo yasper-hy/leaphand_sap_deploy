@@ -1,18 +1,30 @@
 """Real LEAP hand backend (Dynamixel-driven).
 
-This module is deliberately a stub. It is **not** exercised on sim-only hosts
-(including the machine where this file was authored). Its purpose is to:
+Runs against a physical LEAP hand wired through a U2D2 on ``/dev/ttyUSB*``.
+The module mirrors the control pattern in
+``LEAP_Hand_Isaac_Lab/source/LEAP_Isaaclab/LEAP_Isaaclab/deployment_scripts/reorient_z.py``
+but normalises everything to the sim-order / controller interface shared with
+:class:`SimLeapHandBackend` (see ``README.md`` Section 4).
 
-1. Document the sim <-> real contract in one place next to the constants.
-2. Provide a copy-pasteable reference implementation for the deployment host
-   that delegates to
-   ``LEAP_Hand_Isaac_Lab/source/LEAP_Isaaclab/LEAP_Isaaclab/deployment_scripts/reorient_z.py``.
-3. Fail loudly and clearly when ``--backend real`` is requested on a host that
-   does not have the required dependencies or hardware.
+Import is cheap on sim-only hosts: the ``dynamixel_sdk`` /
+``DynamixelClient`` imports happen only inside :meth:`__init__`, so
+``import leap_sap_pd.real_backend`` by itself raises nothing on a host that
+doesn't have the hand wired up. Instantiation on such a host raises
+:class:`RuntimeError` with a full reproduction recipe pointing at
+``README.md``.
 
-The actual Dynamixel imports happen inside :meth:`__init__`, so importing this
-module on a machine without ``dynamixel_sdk`` or the LEAP hand wired up costs
-nothing.
+Safety notes (see ``README.md`` Section 5 for the full checklist):
+
+- :meth:`reset` interpolates linearly from the servo's current position to
+  ``q0`` over 4 seconds, then holds for 1 additional second. The prior
+  revision simply spammed the target 120 times, which with ``kP=800`` was a
+  step command — you almost never want that on a freshly powered-up hand.
+- :meth:`close` disables torque on every servo. ``joint_demo.py`` wraps its
+  control loop in ``try/finally`` so torque is always released on exit,
+  including ``KeyboardInterrupt``.
+- :meth:`__init__` programs ``kP=800``, ``kD=200``, ``kI=0``, and a 500 mA
+  current limit. Override via the constructor kwargs only when you have
+  thermal / mechanical evidence.
 """
 
 from __future__ import annotations
@@ -62,8 +74,13 @@ class RealLeapHandBackend:
     LEAP sim-order convention shared with :class:`SimLeapHandBackend`.
     """
 
-    USB_PORTS: Sequence[str] = ("/dev/ttyUSB0", "/dev/ttyUSB1", "/dev/ttyUSB2")
-    BAUDRATE: int = 4_000_000
+    DEFAULT_USB_PORTS: Sequence[str] = (
+        "/dev/ttyUSB0",
+        "/dev/ttyUSB1",
+        "/dev/ttyUSB2",
+        "/dev/ttyUSB3",
+    )
+    DEFAULT_BAUDRATE: int = 4_000_000
 
     def __init__(
         self,
@@ -75,6 +92,10 @@ class RealLeapHandBackend:
         ki: float = DYNAMIXEL_DEFAULT_KI,
         kd: float = DYNAMIXEL_DEFAULT_KD,
         current_limit_ma: float = DYNAMIXEL_DEFAULT_CURRENT_LIMIT_MA,
+        usb_port: str | None = None,
+        baudrate: int | None = None,
+        reset_ramp_seconds: float = 4.0,
+        reset_hold_seconds: float = 1.0,
     ):
         validate_constants()
         self._device = torch.device(device)
@@ -84,8 +105,10 @@ class RealLeapHandBackend:
         self._ki = ki
         self._kd = kd
         self._current_limit_ma = current_limit_ma
+        self._baudrate = int(baudrate) if baudrate is not None else self.DEFAULT_BAUDRATE
+        self._reset_ramp_seconds = float(reset_ramp_seconds)
+        self._reset_hold_seconds = float(reset_hold_seconds)
 
-        # Fail fast on sim-only hosts.
         try:
             module = importlib.import_module(dynamixel_client_module)
         except ImportError as exc:
@@ -100,23 +123,38 @@ class RealLeapHandBackend:
 
         self._motors = list(range(NUM_JOINTS))
         self._dxl_client = None
+        candidate_ports: Sequence[str]
+        if usb_port is not None:
+            candidate_ports = (usb_port,)
+        else:
+            candidate_ports = self.DEFAULT_USB_PORTS
         last_exc: Exception | None = None
-        for port in self.USB_PORTS:
-            if not os.path.exists(port):
+        tried: list[str] = []
+        for port in candidate_ports:
+            if usb_port is None and not os.path.exists(port):
                 continue
+            tried.append(port)
             try:
-                client = DynamixelClient(self._motors, port, self.BAUDRATE)
+                client = DynamixelClient(self._motors, port, self._baudrate)
                 client.connect()
                 self._dxl_client = client
+                self._usb_port = port
                 break
             except Exception as exc:
                 last_exc = exc
                 continue
         if self._dxl_client is None:
+            if not tried:
+                raise RuntimeError(
+                    "No Dynamixel USB device found. Looked at "
+                    f"{list(candidate_ports)} but none of them exist. "
+                    "Plug in the LEAP hand (U2D2) and re-run, or pass "
+                    "--usb-port /dev/... explicitly."
+                )
             raise RuntimeError(
-                "Failed to open any Dynamixel USB port in "
-                f"{list(self.USB_PORTS)}. Last error: {last_exc!r}. "
-                "Ensure the LEAP hand is powered, the USB cable is plugged in, "
+                f"Failed to open any Dynamixel USB port in {tried}. "
+                f"Last error: {last_exc!r}. Ensure the LEAP hand is powered, "
+                "the USB cable is plugged in, the baudrate matches the servos, "
                 "and the current user has access to /dev/ttyUSB*."
             )
 
@@ -152,11 +190,36 @@ class RealLeapHandBackend:
         return LEAP_SIM_JOINT_ORDER
 
     def reset(self, q0: torch.Tensor) -> None:
-        # Ramp to q0 over ~4 s at control_hz, to match reorient_z.py's boot.
+        """Interpolate linearly from the current servo pose to ``q0``.
+
+        Prior revisions of this method simply spammed the target to the bus
+        120 times, which with ``kP=800`` is a step command, not a ramp.
+        Here we:
+
+        1. read the current servo positions once,
+        2. step a linear interpolation ``p_cur --> q0`` over
+           ``reset_ramp_seconds`` at ``control_hz``,
+        3. hold the final pose for ``reset_hold_seconds`` so the loop
+           converges before :meth:`step` takes over.
+        """
+
         import time
 
-        q0_np = q0.detach().cpu().numpy().reshape(-1, NUM_JOINTS)[0]
-        for _ in range(int(round(4.0 * self._control_hz))):
+        q0_np = q0.detach().cpu().numpy().reshape(-1, NUM_JOINTS)[0].astype(np.float64)
+
+        pos_real_np = np.asarray(self._dxl_client.read_pos(), dtype=np.float64)
+        p_cur_sim = pos_real_np[self._real_to_sim] - SIM_TO_REAL_RAD_OFFSET
+
+        ramp_ticks = max(1, int(round(self._reset_ramp_seconds * self._control_hz)))
+        hold_ticks = max(0, int(round(self._reset_hold_seconds * self._control_hz)))
+
+        for tick in range(ramp_ticks):
+            alpha = (tick + 1) / ramp_ticks
+            target = p_cur_sim + alpha * (q0_np - p_cur_sim)
+            self._command_sim(target)
+            time.sleep(self._dt)
+
+        for _ in range(hold_ticks):
             self._command_sim(q0_np)
             time.sleep(self._dt)
 
@@ -193,12 +256,14 @@ class RealLeapHandBackend:
             "SDK. This host appears to be sim-only.\n"
             f"  Failed import: {module_name!r} ({exc!r}).\n"
             "To enable this backend on a deployment host:\n"
-            "  1. Clone this repository alongside LEAP_Hand_Isaac_Lab.\n"
-            "  2. `pip install dynamixel_sdk`.\n"
-            "  3. Put LEAP_Hand_Isaac_Lab/source/LEAP_Isaaclab on PYTHONPATH so\n"
-            "     `utils.leap_hand_utils.dynamixel_client` resolves.\n"
-            "  4. Plug the LEAP hand into /dev/ttyUSB0..2 and re-run with --backend real.\n"
-            "See IsaacLab_v3/docs/leap_sap_pd_deployment.md for the full walk-through."
+            "  1. `pip install -r requirements.txt` (installs dynamixel-sdk).\n"
+            "  2. Clone LEAP_Hand_Isaac_Lab next to this repo:\n"
+            "       git clone https://github.com/leap-hand/LEAP_Hand_Isaac_Lab.git ../LEAP_Hand_Isaac_Lab\n"
+            "  3. Add it to PYTHONPATH so `utils.leap_hand_utils.dynamixel_client` resolves:\n"
+            "       export PYTHONPATH=\"$PWD/../LEAP_Hand_Isaac_Lab/source/LEAP_Isaaclab/LEAP_Isaaclab:$PYTHONPATH\"\n"
+            "  4. Plug the LEAP hand into /dev/ttyUSB* and re-run with --backend real\n"
+            "     (pass --usb-port /dev/... if your device enumerates elsewhere).\n"
+            "See README.md for the full deployment walk-through."
         )
 
     @classmethod

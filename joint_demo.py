@@ -78,8 +78,34 @@ def _parse_args() -> tuple[argparse.Namespace, list[str]]:
     )
     parser.add_argument(
         "--use-grasp-pose",
+        dest="use_grasp_pose",
         action="store_true",
-        help="Use LEAP reference grasp pose as q0 instead of zeros (mirrors reorient_z.py).",
+        default=None,
+        help=(
+            "Force q0 to the LEAP reference grasp pose (mirrors reorient_z.py). "
+            "Default: ON for --backend real, OFF for --backend sim."
+        ),
+    )
+    parser.add_argument(
+        "--zero-pose",
+        dest="use_grasp_pose",
+        action="store_false",
+        help=(
+            "Force q0 to zeros(16). Only pass this for --backend real if you "
+            "have verified the hand is physically near sim-zero; the default "
+            "grasp pose is the safer home."
+        ),
+    )
+    parser.add_argument(
+        "--usb-port",
+        default=None,
+        help="(real only) Dynamixel USB device path. Default: probe /dev/ttyUSB0..3.",
+    )
+    parser.add_argument(
+        "--baudrate",
+        type=int,
+        default=None,
+        help="(real only) Dynamixel baudrate. Default: 4_000_000 (LEAP stock).",
     )
     parser.add_argument(
         "--bypass-actuator-pd",
@@ -112,7 +138,11 @@ def _parse_per_joint_freq(value: str | None, default: float) -> np.ndarray:
 
 
 def _build_q0(args: argparse.Namespace) -> np.ndarray:
-    if args.use_grasp_pose:
+    if args.use_grasp_pose is None:
+        use_grasp = args.backend == "real"
+    else:
+        use_grasp = bool(args.use_grasp_pose)
+    if use_grasp:
         return np.asarray(DEFAULT_GRASP_POSE_SIM, dtype=np.float64)
     return np.zeros(NUM_JOINTS, dtype=np.float64)
 
@@ -169,7 +199,12 @@ def _run_sim(args: argparse.Namespace, launcher_extras: list[str]) -> int:
 
 
 def _run_real(args: argparse.Namespace, launcher_extras: list[str]) -> int:  # noqa: ARG001
-    """Wrap :class:`RealLeapHandBackend`. Fails loudly on sim-only hosts."""
+    """Wrap :class:`RealLeapHandBackend`. Fails loudly on sim-only hosts.
+
+    Torque is always disabled on exit, including on ``KeyboardInterrupt`` and
+    on exceptions raised inside the control loop. Otherwise a panicked Ctrl+C
+    would leave the servos hot and locked to the last target.
+    """
 
     import torch
 
@@ -179,16 +214,35 @@ def _run_real(args: argparse.Namespace, launcher_extras: list[str]) -> int:  # n
     if args.num_envs != 1:
         raise SystemExit("--backend real only supports --num-envs 1.")
 
-    backend = RealLeapHandBackend(control_hz=args.control_hz, device="cpu")
+    q0_np = _build_q0(args)
+    print(
+        "[leap_sap_pd] real backend: q0 ="
+        f" {'GRASP_POSE' if np.allclose(q0_np, DEFAULT_GRASP_POSE_SIM) else 'ZEROS'}"
+        f" (pass --zero-pose or --use-grasp-pose to override)"
+    )
+
+    backend = RealLeapHandBackend(
+        control_hz=args.control_hz,
+        device="cpu",
+        usb_port=args.usb_port,
+        baudrate=args.baudrate,
+    )
     ctrl = LeapSapPdController(backend, control_hz=args.control_hz)
 
-    q0_np = _build_q0(args)
-    q0_t = torch.as_tensor(q0_np, dtype=torch.float32).view(1, NUM_JOINTS)
-    ctrl.reset(q0_t)
-
-    schedule = _build_schedule(args, q0_np)
-    exit_code = _run_control_loop(args, ctrl, schedule)
-    ctrl.close()
+    exit_code = 0
+    try:
+        q0_t = torch.as_tensor(q0_np, dtype=torch.float32).view(1, NUM_JOINTS)
+        ctrl.reset(q0_t)
+        schedule = _build_schedule(args, q0_np)
+        exit_code = _run_control_loop(args, ctrl, schedule)
+    except KeyboardInterrupt:
+        print("[leap_sap_pd] KeyboardInterrupt: disabling torque and exiting.")
+        exit_code = 130
+    finally:
+        try:
+            ctrl.close()
+        except Exception as exc:  # noqa: BLE001 -- best-effort torque disable
+            print(f"[leap_sap_pd] warning: ctrl.close() failed: {exc!r}")
     return exit_code
 
 
